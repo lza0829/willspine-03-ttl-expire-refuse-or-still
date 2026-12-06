@@ -26,6 +26,19 @@ def db():
         conn.close()
 
 
+# 老库缺列时按此补列，默认值即新库口径。
+POLICY_EXTRA_COLUMNS = {
+    "online_disqual": "TEXT NOT NULL DEFAULT '在线即失资'",
+}
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(policy)").fetchall()}
+    for col, ddl in POLICY_EXTRA_COLUMNS.items():
+        if col not in have:
+            conn.execute(f"ALTER TABLE policy ADD COLUMN {col} {ddl}")
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -78,7 +91,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
           ttl_sec INTEGER NOT NULL,
           auto_fire TEXT NOT NULL DEFAULT '是',
           void_on_reconnect TEXT NOT NULL DEFAULT '否',
-          freeze TEXT NOT NULL DEFAULT '否'
+          freeze TEXT NOT NULL DEFAULT '否',
+          online_disqual TEXT NOT NULL DEFAULT '在线即失资'
         );
         CREATE TABLE IF NOT EXISTS inflight (
           id INTEGER PRIMARY KEY,
@@ -105,3 +119,4 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    _ensure_columns(conn)

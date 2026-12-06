@@ -1,6 +1,76 @@
 from __future__ import annotations
+from datetime import datetime, timezone
 from app.db import db
 from app.services.common import now, row, rows
+
+# 在线失资口径两档：超龄成立后在线阶段还算不算可触发、异常后冲投落不落成功收条。
+DISQUAL_MODES = ("在线即失资", "断开才裁决")
+DEFAULT_DISQUAL = "在线即失资"
+
+
+def _epoch(ts: str) -> float:
+    return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+
+def _now_epoch() -> float:
+    return datetime.now(timezone.utc).timestamp()
+
+
+def policy_mode(pol: dict) -> str:
+    mode = (pol or {}).get("online_disqual")
+    return mode if mode in DISQUAL_MODES else DEFAULT_DISQUAL
+
+
+def will_age(will: dict, pol: dict) -> tuple[int, bool]:
+    """龄 = 当前时刻 - 附着时刻（秒）；龄 > 存活秒即超龄。"""
+    age = max(0, int(_now_epoch() - _epoch(will["at"])))
+    return age, age > int(pol["ttl_sec"])
+
+
+def ensure_over_age_event(conn, will: dict, age: int, ttl: int) -> None:
+    """超龄成立旁读只钉一次事件：连刷不重复、重启不丢，且不改写遗言行本身。"""
+    hit = conn.execute(
+        "SELECT 1 AS x FROM events WHERE kind='超龄成立' AND detail LIKE ? LIMIT 1",
+        (f"遗言{will['id']}:%",),
+    ).fetchone()
+    if hit:
+        return
+    conn.execute(
+        "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+        (
+            will["device_id"],
+            "超龄成立",
+            f"遗言{will['id']}:{will['topic']} 龄{age}秒>存活{ttl}秒",
+            now(),
+        ),
+    )
+
+
+def enrich_will(conn, pol: dict, will: dict) -> dict:
+    """遗言格旁读：龄值数字、是否超龄、按当前口径当场裁决的触发资格。"""
+    age, over = will_age(will, pol)
+    mode = policy_mode(pol)
+    sess = None
+    if will.get("session_id") is not None:
+        sess = row(conn.execute("SELECT * FROM sessions WHERE id=?", (will["session_id"],)).fetchone())
+    if over and will["state"] == "已附着":
+        ensure_over_age_event(conn, will, age, pol["ttl_sec"])
+    if will["state"] != "已附着":
+        trigger = "不可触发"
+    elif mode == "在线即失资" and over:
+        trigger = "不可触发"
+    elif sess and sess.get("state") == "在线":
+        trigger = "可触发"
+    else:
+        trigger = "不可触发"
+    return {
+        **will,
+        "age_sec": age,
+        "over_age": over,
+        "trigger_read": trigger,
+        "session_state": (sess or {}).get("state", "无会话"),
+        "policy_mode": mode,
+    }
 
 
 def overview(device_id: int = 1) -> dict:
@@ -64,14 +134,17 @@ def open_session(device_id: int, client_id: str) -> dict:
 
 def list_wills(device_id: int | None = None) -> list[dict]:
     with db() as conn:
+        pol = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
         if device_id is None:
-            return rows(conn.execute("SELECT * FROM wills ORDER BY id DESC LIMIT 60").fetchall())
-        return rows(
-            conn.execute(
-                "SELECT * FROM wills WHERE device_id=? ORDER BY id DESC LIMIT 60",
-                (device_id,),
-            ).fetchall()
-        )
+            ws = rows(conn.execute("SELECT * FROM wills ORDER BY id DESC LIMIT 60").fetchall())
+        else:
+            ws = rows(
+                conn.execute(
+                    "SELECT * FROM wills WHERE device_id=? ORDER BY id DESC LIMIT 60",
+                    (device_id,),
+                ).fetchall()
+            )
+        return [enrich_will(conn, pol, w) for w in ws]
 
 
 def attach_will(session_id: int, topic: str, payload: str, qos: int = 1, retain: str = "否") -> dict:
@@ -113,30 +186,48 @@ def mark_offline(session_id: int, abnormal: bool = True) -> dict:
             ("离线", now(), session_id),
         )
         delivery = None
-        if abnormal and pol.get("auto_fire") == "是" and sess.get("attached_will_id"):
+        lost_will = None
+        if abnormal and sess.get("attached_will_id"):
             will = row(
                 conn.execute("SELECT * FROM wills WHERE id=?", (sess["attached_will_id"],)).fetchone()
             )
             if will and will["state"] == "已附着":
-                cur = conn.execute(
-                    "INSERT INTO deliveries(will_id, session_id, device_id, topic, payload, state, reason, at) VALUES (?,?,?,?,?,?,?,?)",
-                    (
-                        will["id"],
-                        session_id,
-                        sess["device_id"],
-                        will["topic"],
-                        will["payload"],
-                        "待投",
-                        reason,
-                        now(),
-                    ),
-                )
-                did = cur.lastrowid
-                conn.execute(
-                    "UPDATE wills SET state=? WHERE id=?",
-                    ("待投", will["id"]),
-                )
-                delivery = row(conn.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone())
+                age, over = will_age(will, pol)
+                if over:
+                    ensure_over_age_event(conn, will, age, pol["ttl_sec"])
+                if over and policy_mode(pol) == "在线即失资":
+                    # 在线即失资：超龄遗言不进投递廊，自动投递开闭也旁路不了这一裁决。
+                    conn.execute("UPDATE wills SET state=? WHERE id=?", ("失资", will["id"]))
+                    conn.execute(
+                        "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                        (
+                            sess["device_id"],
+                            "失资",
+                            f"遗言{will['id']}:{will['topic']}超龄失资不入廊",
+                            now(),
+                        ),
+                    )
+                    lost_will = will
+                elif pol.get("auto_fire") == "是":
+                    cur = conn.execute(
+                        "INSERT INTO deliveries(will_id, session_id, device_id, topic, payload, state, reason, at) VALUES (?,?,?,?,?,?,?,?)",
+                        (
+                            will["id"],
+                            session_id,
+                            sess["device_id"],
+                            will["topic"],
+                            will["payload"],
+                            "待投",
+                            reason,
+                            now(),
+                        ),
+                    )
+                    did = cur.lastrowid
+                    conn.execute(
+                        "UPDATE wills SET state=? WHERE id=?",
+                        ("待投", will["id"]),
+                    )
+                    delivery = row(conn.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone())
         elif not abnormal and sess.get("attached_will_id"):
             conn.execute(
                 "UPDATE wills SET state=? WHERE id=?",
@@ -147,7 +238,11 @@ def mark_offline(session_id: int, abnormal: bool = True) -> dict:
             (sess["device_id"], "离线", f"会话{session_id}:{reason}", now()),
         )
         sess2 = row(conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone())
-        return {"结果": "已离线", "会话": sess2, "投递": delivery, "原因": reason}
+        result = {"结果": "已离线", "会话": sess2, "投递": delivery, "原因": reason}
+        if lost_will:
+            result["失资遗言"] = lost_will["id"]
+            result["说明"] = f"遗言{lost_will['id']}超龄失资，未入投递廊"
+        return result
 
 
 def list_deliveries(device_id: int | None = None) -> list[dict]:
@@ -172,6 +267,27 @@ def flush_delivery(delivery_id: int) -> dict:
             return {"结果": "无投递", "说明": f"投递{delivery_id}不存在"}
         if d["state"] != "待投":
             return {"结果": "不可投", "投递": d}
+        will = row(conn.execute("SELECT * FROM wills WHERE id=?", (d["will_id"],)).fetchone())
+        if will:
+            age, over = will_age(will, pol)
+            if over:
+                ensure_over_age_event(conn, will, age, pol["ttl_sec"])
+                if policy_mode(pol) == "在线即失资":
+                    # 口径按当前规钉当场裁决：拨到在线即失资后，旧投递也冲不出成功收条。
+                    conn.execute(
+                        "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                        (
+                            d["device_id"],
+                            "失资拒投",
+                            f"投递{delivery_id}->遗言{will['id']}超龄失资",
+                            now(),
+                        ),
+                    )
+                    return {
+                        "结果": "失资拒投",
+                        "说明": f"遗言{will['id']}龄{age}秒超存活{pol['ttl_sec']}秒，在线即失资口径下不落成功收条",
+                        "投递": d,
+                    }
         conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("已投", delivery_id))
         conn.execute(
             "UPDATE wills SET state=? WHERE id=?",
@@ -297,8 +413,10 @@ def get_policy() -> dict:
 
 
 def set_policy(**kwargs) -> dict:
-    allowed = {"ttl_sec", "auto_fire", "void_on_reconnect", "freeze"}
+    allowed = {"ttl_sec", "auto_fire", "void_on_reconnect", "freeze", "online_disqual"}
     fields = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    if "online_disqual" in fields and fields["online_disqual"] not in DISQUAL_MODES:
+        del fields["online_disqual"]
     if not fields:
         return get_policy()
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -336,7 +454,10 @@ def half_start(session_id: int, kind: str = "投递") -> dict:
         sess = row(conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone())
         if not sess:
             return {"结果": "无会话"}
-        snap = f"ttl={pol['ttl_sec']};auto={pol['auto_fire']};void={pol['void_on_reconnect']}"
+        snap = (
+            f"ttl={pol['ttl_sec']};auto={pol['auto_fire']};void={pol['void_on_reconnect']}"
+            f";disqual={policy_mode(pol)}"
+        )
         pending = row(
             conn.execute(
                 "SELECT * FROM deliveries WHERE session_id=? AND state='待投' ORDER BY id LIMIT 1",
